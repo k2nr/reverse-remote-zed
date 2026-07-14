@@ -19,7 +19,8 @@ command -v curl >/dev/null || fail "curl is required"
 command -v tar >/dev/null || fail "tar is required"
 
 readonly github_repository="k2nr/reverse-remote-zed"
-readonly source_ref="${REVERSE_REMOTE_ZED_REF:-main}"
+readonly default_source_ref="11831a06d4f475a50baf8e15ed68e3adb4e6a61f"
+readonly source_ref="${REVERSE_REMOTE_ZED_REF:-$default_source_ref}"
 case "$source_ref" in
     ''|/*|*..*|*[!A-Za-z0-9._/-]*) fail "REVERSE_REMOTE_ZED_REF contains unsupported characters" ;;
 esac

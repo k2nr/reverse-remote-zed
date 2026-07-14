@@ -38,7 +38,8 @@ forced command の応答までを検証する。
 `bootstrap.sh`はclone不要の入口として、指定GitHub refの単一archiveをHTTPSで
 一時ディレクトリへ取得し、引数をそのままinstallerへ渡す。単一snapshotから実行するため
 installerとpayloadの世代は混在しない。終了時に一時ファイルを削除し、checkoutやbootstrap
-固有の永続ファイルを残さない。refは環境変数でcommit SHAまたはtagへ固定できる。
+固有の永続ファイルを残さない。デフォルトrefは公開済みcommit SHAへ固定し、環境変数でも
+commit SHAまたはtagを指定できる。
 
 既存の remote command path が本プロジェクトの symlink でない場合、
 installer は失敗し、置換しない。初回の `~/.ssh/config` 変更前に backup を

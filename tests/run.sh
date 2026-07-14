@@ -230,6 +230,8 @@ if REVERSE_REMOTE_ZED_REF='../unsafe' REVERSE_REMOTE_ZED_ARCHIVE_URL="file://$tm
     "$ROOT/bootstrap.sh" --help >/dev/null 2>&1; then
     fail "bootstrap accepted an unsafe source ref"
 fi
+grep -q 'readonly default_source_ref="11831a06d4f475a50baf8e15ed68e3adb4e6a61f"' \
+    "$ROOT/bootstrap.sh" || fail "bootstrap default source is not version-pinned"
 pass "bootstrap installs without a repository checkout"
 
 uninstall_home="$tmp/uninstall-home"

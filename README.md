@@ -37,7 +37,12 @@ Before running the installer, enable macOS Remote Login manually:
    that will run Zed.
 4. Keep **Allow full disk access for remote users** turned off.
 
-**Pending:** A version-pinned one-line installer will be provided here.
+Replace `my-server` with a `Host` name from `~/.ssh/config`, then run this on
+your Mac:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/k2nr/reverse-remote-zed/11831a06d4f475a50baf8e15ed68e3adb4e6a61f/bootstrap.sh | REVERSE_REMOTE_ZED_REF=11831a06d4f475a50baf8e15ed68e3adb4e6a61f bash -s -- my-server
+```
 
 ## How It Works
 
