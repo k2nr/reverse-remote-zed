@@ -1,0 +1,138 @@
+#!/bin/zsh
+
+set -eu
+
+readonly MAX_PATH_BYTES=16384
+readonly INPUT_TIMEOUT_SECONDS=10
+readonly CALLBACK_PATH=$0
+
+fail() {
+    print -u2 -- "reverse-remote-zed: $*"
+    exit 64
+}
+
+[[ $# -eq 1 ]] || fail "missing profile"
+profile=$1
+
+case "$profile" in
+    (''|*[!A-Za-z0-9._-]*) fail "invalid profile" ;;
+esac
+
+config="$HOME/.local/share/reverse-remote-zed/profiles/$profile"
+[[ -f "$config" && ! -L "$config" ]] || fail "profile not found"
+
+{
+    IFS= read -r ssh_host || fail "invalid profile"
+    IFS= read -r remote_user || fail "invalid profile"
+    IFS= read -r zed_cli || fail "invalid profile"
+    IFS= read -r expected_forced_command || fail "invalid profile"
+    if IFS= read -r extra; then
+        fail "invalid profile"
+    fi
+} < "$config"
+
+case "$ssh_host" in
+    (''|*[!A-Za-z0-9._-]*) fail "invalid SSH host" ;;
+esac
+case "$remote_user" in
+    (''|*[!A-Za-z0-9._-]*) fail "invalid remote user" ;;
+esac
+[[ "$zed_cli" = /* && -x "$zed_cli" ]] || fail "Zed CLI is not executable"
+
+file_mode() {
+    /usr/bin/stat -f '%Lp' "$1" 2>/dev/null || fail "cannot inspect file permissions"
+}
+
+file_owner() {
+    /usr/bin/stat -f '%Su' "$1" 2>/dev/null || fail "cannot inspect file owner"
+}
+
+audit_log() {
+    /usr/bin/logger -t reverse-remote-zed -- "event=$1 profile=$profile" >/dev/null 2>&1 || true
+}
+
+doctor() {
+    local current_user auth_file marker expected_prefix auth_entry
+    local -i matching_entries=0 valid_entries=0
+
+    current_user=$(/usr/bin/id -un)
+    [[ "$(file_owner "$config")" == "$current_user" ]] || fail "profile owner is unsafe"
+    [[ "$(file_mode "$config")" == 600 ]] || fail "profile permissions must be 600"
+    [[ "$(file_owner "$CALLBACK_PATH")" == "$current_user" ]] || fail "callback owner is unsafe"
+    [[ "$(file_mode "$CALLBACK_PATH")" == 755 ]] || fail "callback permissions must be 755"
+
+    auth_file="$HOME/.ssh/authorized_keys"
+    [[ -f "$auth_file" && ! -L "$auth_file" ]] || fail "authorized_keys is missing or unsafe"
+    [[ "$(file_owner "$auth_file")" == "$current_user" ]] || fail "authorized_keys owner is unsafe"
+    [[ "$(file_mode "$auth_file")" == 600 ]] || fail "authorized_keys permissions must be 600"
+    marker="reverse-remote-zed:$profile"
+    expected_prefix="from=\"127.0.0.1\",restrict,command=\"$expected_forced_command\" "
+    while IFS= read -r auth_entry; do
+        if [[ "${auth_entry##* }" == "$marker" ]]; then
+            (( matching_entries += 1 ))
+            if [[ "$auth_entry" == "$expected_prefix"* && "$auth_entry" == *" ssh-ed25519 "* ]]; then
+                (( valid_entries += 1 ))
+            fi
+        fi
+    done < "$auth_file"
+    (( matching_entries == 1 && valid_entries == 1 )) ||
+        fail "authorized_keys callback restriction is missing or unsafe"
+
+    audit_log doctor
+    print -- "reverse-remote-zed: ok"
+}
+
+original_command=${SSH_ORIGINAL_COMMAND:-}
+if [[ "$original_command" == doctor ]]; then
+    doctor
+    exit 0
+fi
+[[ -z "$original_command" ]] || fail "command not allowed"
+
+remote_path=$(RRZ_INPUT_LIMIT=$MAX_PATH_BYTES RRZ_INPUT_TIMEOUT=$INPUT_TIMEOUT_SECONDS \
+    /usr/bin/perl -e '
+        use strict;
+        use warnings;
+        $SIG{ALRM} = sub { die "timeout\n" };
+        alarm($ENV{RRZ_INPUT_TIMEOUT});
+        # Read one byte past the longest valid "path + newline" request so
+        # trailing data cannot be hidden after an otherwise valid path.
+        my $limit = $ENV{RRZ_INPUT_LIMIT} + 2;
+        my $input = "";
+        while (length($input) < $limit) {
+            my $read = sysread(STDIN, my $chunk, $limit - length($input));
+            defined($read) or die "read\n";
+            last if $read == 0;
+            $input .= $chunk;
+        }
+        alarm(0);
+        length($input) > 0 or die "empty\n";
+        $input =~ /\A([^\n]*)\n\z/ or die "format\n";
+        length($1) <= $ENV{RRZ_INPUT_LIMIT} or die "large\n";
+        print $1;
+    ') || fail "invalid, oversized, or incomplete path input"
+[[ "$remote_path" = /* ]] || fail "path must be absolute"
+path_bytes=$(LC_ALL=C print -rn -- "$remote_path" | /usr/bin/wc -c | /usr/bin/tr -d '[:space:]')
+(( path_bytes <= MAX_PATH_BYTES )) || fail "path exceeds $MAX_PATH_BYTES bytes"
+
+percent_encode_path() {
+    local input=$1 output='' char encoded i
+    local LC_ALL=C
+
+    for ((i = 1; i <= ${#input}; i++)); do
+        char=${input[i]}
+        case "$char" in
+            ([A-Za-z0-9._~/-]) output+=$char ;;
+            (*)
+                printf -v encoded '%%%02X' "'$char"
+                output+=$encoded
+                ;;
+        esac
+    done
+
+    print -r -- "$output"
+}
+
+encoded_path=$(percent_encode_path "$remote_path")
+audit_log open
+exec "$zed_cli" "ssh://${remote_user}@${ssh_host}:${encoded_path}"

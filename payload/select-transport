@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+fail() {
+    printf 'reverse-remote-zed transport selector: %s\n' "$*" >&2
+    exit 1
+}
+
+[[ $# -eq 2 ]] || fail "expected SSH host and fallback port"
+ssh_host=$1
+callback_port=$2
+
+ssh_run() {
+    ssh -o ExitOnForwardFailure=no -o LogLevel=ERROR "$@"
+}
+
+transport=tcp
+callback_endpoint=$callback_port
+remote_connector=-
+remote_home=$(ssh_run "$ssh_host" 'printf %s "$HOME"')
+case "$remote_home" in
+    /*) ;;
+    *) fail "could not determine the remote home directory" ;;
+esac
+case "$remote_home" in
+    *[!A-Za-z0-9_./-]*) fail "remote home directory contains unsupported characters" ;;
+esac
+
+socket_dir="$remote_home/.local/state/reverse-remote-zed"
+socket_path="$socket_dir/callback-$ssh_host.sock"
+probe_socket="$socket_dir/.probe-$ssh_host-$$.sock"
+connector_candidate=$(ssh_run "$ssh_host" 'set -eu
+    connector=$(command -v nc 2>/dev/null || true)
+    if [ -n "$connector" ] && "$connector" -h 2>&1 | grep -Eq "(^|[ ,])-U([ ,]|$)"; then
+        printf %s "$connector"
+    fi' || true)
+case "$connector_candidate" in
+    /*) ;;
+    *) connector_candidate= ;;
+esac
+case "$connector_candidate" in
+    *[!A-Za-z0-9_./-]*) connector_candidate= ;;
+esac
+
+if [[ -n "$connector_candidate" && ${#socket_path} -le 100 && ${#probe_socket} -le 100 ]]; then
+    ssh_run "$ssh_host" sh -s -- "$socket_dir" "$probe_socket" <<'REMOTE_SOCKET_PREPARE'
+        set -eu
+        socket_dir=$1
+        probe_socket=$2
+        umask 077
+        mkdir -p "$socket_dir"
+        chmod 700 "$socket_dir"
+        rm -f "$probe_socket"
+REMOTE_SOCKET_PREPARE
+
+    # OpenSSH limits control socket paths to about 100 bytes. macOS TMPDIR is
+    # commonly too long, so use a private short directory under /tmp.
+    probe_dir=$(mktemp -d "/tmp/rrz-probe.XXXXXX")
+    probe_control="$probe_dir/control"
+    probe_control_secondary="$probe_dir/control-2"
+    probe_started=false
+    probe_secondary_started=false
+    cleanup_probe() {
+        if [[ "$probe_secondary_started" == true ]]; then
+            ssh -F /dev/null -S "$probe_control_secondary" -O exit "$ssh_host" \
+                >/dev/null 2>&1 || true
+        fi
+        if [[ "$probe_started" == true ]]; then
+            ssh -F /dev/null -S "$probe_control" -O exit "$ssh_host" >/dev/null 2>&1 || true
+        fi
+        rm -rf "$probe_dir"
+    }
+    trap cleanup_probe EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if ssh -fN -M -S "$probe_control" -o BatchMode=yes -o ConnectTimeout=10 \
+        -o ClearAllForwardings=yes -o ControlPersist=no "$ssh_host"; then
+        probe_started=true
+        if ssh -F /dev/null -S "$probe_control" -O forward \
+            -R "$probe_socket:127.0.0.1:22" "$ssh_host" >/dev/null 2>&1 &&
+            ssh_run "$ssh_host" sh -s -- "$probe_socket" "$connector_candidate" <<'REMOTE_SOCKET_PROBE'
+                set -eu
+                socket_path=$1
+                connector=$2
+                [ -S "$socket_path" ] || exit 1
+                banner=$("$connector" -w 2 -U "$socket_path" </dev/null 2>/dev/null |
+                    sed -n '1p')
+                case "$banner" in SSH-2.0-*) ;; *) exit 1 ;; esac
+REMOTE_SOCKET_PROBE
+        then
+            # A server with StreamLocalBindUnlink enabled can let a second
+            # connection silently replace the first listener. Select Unix
+            # sockets only when a competing forward is rejected.
+            if ssh -fN -M -S "$probe_control_secondary" -o BatchMode=yes \
+                -o ConnectTimeout=10 -o ClearAllForwardings=yes \
+                -o ControlPersist=no "$ssh_host"; then
+                probe_secondary_started=true
+                if ! ssh -F /dev/null -S "$probe_control_secondary" -O forward \
+                    -R "$probe_socket:127.0.0.1:22" "$ssh_host" >/dev/null 2>&1; then
+                    transport=unix
+                    callback_endpoint=$socket_path
+                    remote_connector=$connector_candidate
+                fi
+            fi
+        fi
+    fi
+    cleanup_probe
+    trap - EXIT HUP INT TERM
+fi
+
+if [[ "$transport" != unix ]]; then
+    ssh_run "$ssh_host" sh -s -- "$probe_socket" "$socket_dir" <<'REMOTE_SOCKET_CLEANUP'
+        rm -f "$1"
+        rmdir "$2" 2>/dev/null || true
+REMOTE_SOCKET_CLEANUP
+fi
+
+printf '%s\n%s\n%s\n' "$transport" "$callback_endpoint" "$remote_connector"

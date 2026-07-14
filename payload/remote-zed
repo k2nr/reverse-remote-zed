@@ -1,0 +1,208 @@
+#!/bin/sh
+
+# Managed by reverse-remote-zed. Do not edit this installed copy.
+set -eu
+
+fail() {
+    printf 'reverse-remote-zed: %s\n' "$*" >&2
+    exit 1
+}
+
+config=${REVERSE_REMOTE_ZED_CONFIG:-"$HOME/.config/reverse-remote-zed/config"}
+[ -f "$config" ] || fail "configuration not found: $config"
+
+exec 3< "$config"
+IFS= read -r config_version <&3 || fail "invalid configuration"
+IFS= read -r mac_user <&3 || fail "invalid configuration"
+IFS= read -r transport <&3 || fail "invalid configuration"
+IFS= read -r callback_endpoint <&3 || fail "invalid configuration"
+IFS= read -r connector <&3 || fail "invalid configuration"
+IFS= read -r identity_name <&3 || fail "invalid configuration"
+IFS= read -r known_hosts_name <&3 || fail "invalid configuration"
+IFS= read -r profile_name <&3 || fail "invalid configuration"
+if IFS= read -r extra <&3; then
+    fail "invalid configuration"
+fi
+exec 3<&-
+
+case "$mac_user" in
+    ''|*[!A-Za-z0-9._-]*) fail "invalid callback user" ;;
+esac
+[ "$config_version" = 2 ] || fail "unsupported configuration version"
+case "$transport" in
+    tcp)
+        case "$callback_endpoint" in
+            ''|*[!0-9]*) fail "invalid callback port" ;;
+        esac
+        [ "$callback_endpoint" -ge 1024 ] 2>/dev/null &&
+            [ "$callback_endpoint" -le 65535 ] 2>/dev/null ||
+            fail "invalid callback port"
+        [ "$connector" = - ] || fail "invalid TCP connector"
+        ;;
+    unix)
+        case "$callback_endpoint" in
+            /*) ;;
+            *) fail "invalid callback socket" ;;
+        esac
+        case "$callback_endpoint" in
+            *[!A-Za-z0-9_./-]*) fail "invalid callback socket" ;;
+        esac
+        case "$connector" in
+            /*) ;;
+            *) fail "invalid Unix socket connector" ;;
+        esac
+        case "$connector" in
+            *[!A-Za-z0-9_./-]*) fail "invalid Unix socket connector" ;;
+        esac
+        [ -x "$connector" ] || fail "Unix socket connector is not executable"
+        ;;
+    *) fail "invalid callback transport" ;;
+esac
+case "$identity_name" in
+    *[!A-Za-z0-9._-]*|'') fail "invalid callback identity name" ;;
+esac
+case "$known_hosts_name" in
+    *[!A-Za-z0-9._-]*|'') fail "invalid known_hosts name" ;;
+esac
+case "$profile_name" in
+    *[!A-Za-z0-9._-]*|'') fail "invalid profile name" ;;
+esac
+identity_file="$HOME/.ssh/$identity_name"
+[ -f "$identity_file" ] || fail "callback identity not found"
+
+known_hosts="$HOME/.ssh/$known_hosts_name"
+
+file_mode() {
+    if mode=$(stat -c '%a' "$1" 2>/dev/null); then
+        printf '%s\n' "$mode"
+        return
+    fi
+    stat -f '%Lp' "$1" 2>/dev/null || fail "cannot inspect file permissions: $1"
+}
+
+check_private_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] || fail "private file is missing or unsafe: $1"
+    [ "$(file_mode "$1")" = 600 ] || fail "private file permissions must be 600: $1"
+}
+
+file_owner() {
+    if owner=$(stat -c '%U' "$1" 2>/dev/null); then
+        printf '%s\n' "$owner"
+        return
+    fi
+    stat -f '%Su' "$1" 2>/dev/null || fail "cannot inspect file owner: $1"
+}
+
+check_owned_file() {
+    check_private_file "$1"
+    [ "$(file_owner "$1")" = "$(id -un)" ] || fail "private file owner is unsafe: $1"
+}
+
+callback_ssh() {
+    if [ "$transport" = unix ]; then
+        proxy_command="exec $connector -U $callback_endpoint"
+        ssh -T \
+            -o "ProxyCommand=$proxy_command" \
+            -i "$identity_file" \
+            -o BatchMode=yes \
+            -o ConnectTimeout=5 \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o "HostKeyAlias=reverse-remote-zed-$profile_name" \
+            -o "UserKnownHostsFile=$known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no \
+            "$mac_user@reverse-remote-zed-$profile_name" "$@"
+        return
+    fi
+
+    ssh -T \
+        -p "$callback_endpoint" \
+        -i "$identity_file" \
+        -o BatchMode=yes \
+        -o ConnectTimeout=5 \
+        -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes \
+        -o "HostKeyAlias=reverse-remote-zed-$profile_name" \
+        -o "UserKnownHostsFile=$known_hosts" \
+        -o GlobalKnownHostsFile=/dev/null \
+        -o UpdateHostKeys=no \
+        "$mac_user@127.0.0.1" "$@"
+}
+
+doctor() {
+    check_owned_file "$config"
+    check_owned_file "$identity_file"
+    check_owned_file "$known_hosts"
+    if [ "$transport" = unix ]; then
+        socket_dir=${callback_endpoint%/*}
+        [ -d "$socket_dir" ] && [ ! -L "$socket_dir" ] ||
+            fail "callback socket directory is missing or unsafe"
+        [ "$(file_owner "$socket_dir")" = "$(id -un)" ] ||
+            fail "callback socket directory owner is unsafe"
+        [ "$(file_mode "$socket_dir")" = 700 ] ||
+            fail "callback socket directory permissions must be 700"
+        [ -S "$callback_endpoint" ] || fail "callback socket is unavailable; reconnect SSH"
+    fi
+    result=$(callback_ssh doctor </dev/null) ||
+        fail "callback unavailable; reconnect SSH or add the RemoteForward to the current session"
+    [ "$result" = "reverse-remote-zed: ok" ] || fail "unexpected callback response"
+    printf '%s\n' "$result"
+}
+
+absolute_path() {
+    target=$1
+    case "$target" in
+        *'
+'*) fail "paths containing newlines are not supported" ;;
+    esac
+
+    if realpath -m -- "$target" >/dev/null 2>&1; then
+        realpath -m -- "$target"
+        return
+    fi
+    if resolved=$(realpath -- "$target" 2>/dev/null); then
+        printf '%s\n' "$resolved"
+        return
+    fi
+
+    parent=$(dirname -- "$target")
+    leaf=$(basename -- "$target")
+    parent=$(cd -- "$parent" 2>/dev/null && pwd -P) ||
+        fail "cannot resolve path: $target"
+    printf '%s/%s\n' "$parent" "$leaf"
+}
+
+if [ "${1:-}" = "--help" ]; then
+    cat <<'EOF'
+Usage: zed [--] [PATH ...]
+       zed --doctor
+
+Open remote PATHs in Zed running on the connected Mac.
+EOF
+    exit 0
+fi
+
+if [ "${1:-}" = "--doctor" ]; then
+    [ "$#" -eq 1 ] || fail "--doctor does not accept paths"
+    doctor
+    exit 0
+fi
+
+if [ "${1:-}" = "--" ]; then
+    shift
+elif [ "${1:-}" != "" ]; then
+    case "$1" in
+        -*) fail "unsupported option: $1" ;;
+    esac
+fi
+
+[ "$#" -gt 0 ] || set -- .
+
+for target in "$@"; do
+    case "$target" in
+        -*) fail "use -- before a path beginning with '-'" ;;
+    esac
+    path=$(absolute_path "$target")
+    printf '%s\n' "$path" | callback_ssh
+done
